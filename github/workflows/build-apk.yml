@@ -1,0 +1,81 @@
+# Compile MEDIA PLAYER PRO dans le cloud (GitHub Actions), en 2 versions :
+#  - APK « direct » (site / panel, mise à jour automatique)  → MediaPlayerPro-<version>-direct.apk
+#  - AAB « play » (à envoyer dans la Play Console)            → MediaPlayerPro-<version>-play.aab
+# Secrets (Settings → Secrets and variables → Actions) :
+#  - PANEL_API, APP_KEY (obligatoires)
+#  - UPLOAD_KEYSTORE_B64, UPLOAD_STORE_PASSWORD, UPLOAD_KEY_ALIAS, UPLOAD_KEY_PASSWORD (clé d'envoi Play ;
+#    sans eux, l'AAB n'est pas fabriqué)
+# Résultat : Actions → dernier build → Artifacts → MediaPlayerPro-<version>
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # historique complet : pour savoir quel zip a été envoyé en dernier
+
+      - name: Choisir le zip le plus récent (dernier envoyé sur GitHub)
+        run: |
+          shopt -s nullglob
+          ZIPS=( *.zip )
+          if [ ${#ZIPS[@]} -eq 0 ]; then echo "::error::Aucun fichier .zip dans le dépôt"; exit 1; fi
+          BEST=""; BEST_T=0
+          for f in "${ZIPS[@]}"; do
+            t=$(git log -1 --format=%ct -- "$f"); t=${t:-0}
+            echo "  $f  (envoyé le $(date -d @$t '+%Y-%m-%d %H:%M'))"
+            if [ "$t" -ge "$BEST_T" ]; then BEST_T=$t; BEST="$f"; fi
+          done
+          echo "======> ZIP UTILISÉ : $BEST"
+          if [ ${#ZIPS[@]} -gt 1 ]; then echo "::warning::${#ZIPS[@]} zips dans le dépôt. Utilisé : $BEST (le plus récent)."; fi
+          rm -rf src && mkdir src && unzip -q -o "$BEST" -d src
+          G=$(find src -path '*player/gradlew' | head -1)
+          if [ -z "$G" ]; then echo "::error::player/gradlew introuvable dans $BEST"; exit 1; fi
+          P=$(dirname "$G")
+          V=$(grep -oE 'versionName *= *"[^"]+"' "$P/app/build.gradle.kts" | grep -oE '"[^"]+"' | tr -d '"')
+          echo "======> VERSION : $V"
+          echo "PLAYER=$P" >> $GITHUB_ENV
+          echo "APPVER=$V" >> $GITHUB_ENV
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build
+        env:
+          PANEL_API: ${{ secrets.PANEL_API }}
+          APP_KEY: ${{ secrets.APP_KEY }}
+          UPLOAD_KEYSTORE_B64: ${{ secrets.UPLOAD_KEYSTORE_B64 }}
+          UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+        run: |
+          if [ -z "$PANEL_API" ] || [ -z "$APP_KEY" ]; then
+            echo "::error::Secrets PANEL_API / APP_KEY absents dans CE dépôt (Settings → Secrets and variables → Actions). Sans eux l'application serait en mode test, sans panel."
+            exit 1
+          fi
+          echo "Panel: OK"
+          cd "$PLAYER" && chmod +x gradlew
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          # 1) APK du site (clé fixe du dépôt)
+          ./gradlew assembleDirectRelease --no-daemon
+          cp app/build/outputs/apk/direct/release/*.apk "$GITHUB_WORKSPACE/out/MediaPlayerPro-${APPVER}-direct.apk"
+          # 2) Play Store (AAB signé avec la clé d'envoi)
+          if [ -n "$UPLOAD_KEYSTORE_B64" ]; then
+            echo "$UPLOAD_KEYSTORE_B64" | base64 -d > app/upload.keystore
+            ./gradlew bundlePlayRelease --no-daemon
+            cp app/build/outputs/bundle/playRelease/*.aab "$GITHUB_WORKSPACE/out/MediaPlayerPro-${APPVER}-play.aab"
+            rm -f app/upload.keystore
+          else
+            echo "::warning::Pas de clé d'envoi Play (UPLOAD_KEYSTORE_B64) : seul l'APK du site est fabriqué."
+          fi
+          ls -la "$GITHUB_WORKSPACE/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MediaPlayerPro-${{ env.APPVER }}
+          path: out/*
